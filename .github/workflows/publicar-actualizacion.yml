@@ -1,0 +1,70 @@
+name: Publicar aviso de actualización
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Etiqueta de la versión publicada (ej. v1.6.3.6)
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: actualizar-canal
+  cancel-in-progress: false
+jobs:
+  canal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Verificar APK publicada y actualizar el canal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="${TAG#v}"
+          asset="Imperio_Conquista_${version}.apk"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,body,assets > /tmp/ic-release.json
+          python3 -c 'import json,sys; r=json.load(open("/tmp/ic-release.json")); assert not r["isDraft"] and not r["isPrerelease"], "Publica una versión normal, no un borrador ni una versión preliminar"; assert sum(a["name"]==sys.argv[1] for a in r["assets"])==1, "Falta la APK esperada"' "$asset"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --output /tmp/imperio.apk
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?}}"
+          bt="$sdk/build-tools/35.0.0"
+          if [ ! -x "$bt/apksigner" ] || [ ! -x "$bt/aapt" ]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" 'build-tools;35.0.0'
+          fi
+          "$bt/apksigner" verify --verbose --print-certs /tmp/imperio.apk > /tmp/ic-cert.txt
+          "$bt/aapt" dump badging /tmp/imperio.apk > /tmp/ic-badging.txt
+          python3 - "$version" "$TAG" "$asset" <<'PY'
+          import hashlib,json,re,sys
+          from pathlib import Path
+          version,tag,asset=sys.argv[1:]
+          certs=re.findall(r'Signer #\d+ certificate SHA-256 digest: ([a-fA-F0-9]+)',Path('/tmp/ic-cert.txt').read_text())
+          assert [x.lower() for x in certs]==['a419764a534fbc623e5e4fe5170784ef61f2df71ebe20f7b5f514844765cc02c'], 'Firma de autor incorrecta'
+          b=Path('/tmp/ic-badging.txt').read_text()
+          m=re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'",b,re.M)
+          assert m and m[1]=='com.erick.testvik' and m[3]==version,'Paquete o versión incorrectos'
+          code=int(m[2])
+          previous=json.loads(Path('version.json').read_text())
+          if code<=previous['versionCode']:
+              print('Esta versión no es posterior a la anunciada; no se modifica el canal.')
+              sys.exit(0)
+          release=json.loads(Path('/tmp/ic-release.json').read_text())
+          notes=(release.get('body') or 'Mejoras del juego.').strip()[:1800]
+          url=f'https://github.com/naiieiieriik-commits/Imperio-Conquista-Actualizaciones/releases/download/{tag}/{asset}'
+          with open('/tmp/imperio.apk','rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+          Path('version.json').write_text(json.dumps(dict(version=version,versionCode=code,url=url,notes=notes,sha256=digest),ensure_ascii=False,indent=2)+'\n')
+          PY
+          if ! git diff --quiet -- version.json; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add version.json
+            git commit -m "Anunciar actualización $TAG"
+            git push origin HEAD:main
+          fi
